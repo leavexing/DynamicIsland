@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>5.20</string>
+    <string>5.49</string>
     <key>CFBundleVersion</key>
-    <string>60</string>
+    <string>89</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.music</string>
     <key>LSMinimumSystemVersion</key>
@@ -29,7 +29,9 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
-    <string>灵动岛需要读取并控制「音乐」中正在播放的歌曲。</string>
+    <string>灵动岛使用自动化读取 Apple Music 或 Spotify 的播放状态，并响应播放、切歌和收藏操作。</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>开启真实频谱后，灵动岛会分析当前播放器的声音。音频只在内存中处理。</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>

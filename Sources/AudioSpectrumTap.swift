@@ -3,80 +3,99 @@ import CoreAudio
 import AudioToolbox
 import Accelerate
 
-/// 用 Core Audio 的进程音频 Tap 捕获系统声音，做实时频谱分析。
-@available(macOS 14.2, *)
+/// 仅分析指定播放器的单声道输出，样本保留在固定长度的内存缓冲中。
 final class AudioSpectrumTap {
-    var onBands: (([CGFloat]) -> Void)?
+    private let analysisQueue = DispatchQueue(label: "com.local.dynamicisland.spectrum", qos: .utility)
+    private var onBands: (([CGFloat]) -> Void)?
+    private var tapUUID: UUID?
+    private var tappedObjects = [AudioObjectID]()
 
+    private static let fftSize = 2048
+    private static let fftLog2: vDSP_Length = 11
     private let lock = NSLock()
-    private var pending: [Float] = []
+    private var pending = [Float](repeating: 0, count: fftSize)
+    private var writeIndex = 0
+    private var pendingCount = 0
+    private var hasNewSamples = false
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
-    private var tapDescription: CATapDescription?
-    private var fftSetup: FFTSetup?
-    private var hannWindow: [Float] = []
+    private let fftSetup = vDSP_create_fftsetup(fftLog2, FFTRadix(kFFTRadix2))
+    private let hannWindow: [Float] = (0..<fftSize).map { index in
+        Float(0.5 - 0.5 * cos(2 * Double.pi * Double(index) / Double(fftSize)))
+    }
+    private var bandBins: [ClosedRange<Int>] = []
     private var timer: DispatchSourceTimer?
     private var smoothed: [CGFloat] = [0, 0, 0, 0, 0, 0, 0]
-    private var peakDB: Double = -40.0
+    private var bandPeaks = [Double](repeating: -80, count: 7)
+    private var bandDecibels = [Double](repeating: -180, count: 7)
 
     // 预分配的工作缓冲，避免每次分析都申请内存
-    private var monoScratch = [Float](repeating: 0, count: 8192)
-    private var frameBuffer = [Float](repeating: 0, count: 1024)
-    private var windowedBuffer = [Float](repeating: 0, count: 1024)
-    private var realBuffer = [Float](repeating: 0, count: 512)
-    private var imagBuffer = [Float](repeating: 0, count: 512)
-    private var magnitudeBuffer = [Float](repeating: 0, count: 512)
-    private var decibelScratch = [Double](repeating: -80, count: 7)
-    private var valuesScratch = [CGFloat](repeating: 0, count: 7)
+    private var frameBuffer = [Float](repeating: 0, count: fftSize)
+    private var windowedBuffer = [Float](repeating: 0, count: fftSize)
+    private var realBuffer = [Float](repeating: 0, count: fftSize / 2)
+    private var imagBuffer = [Float](repeating: 0, count: fftSize / 2)
+    private var magnitudeBuffer = [Float](repeating: 0, count: fftSize / 2)
+    private let bandEdges: [Double] = [30, 100, 200, 400, 800, 1600, 3200, 12000]
+    private let bandFloors: [Double] = [-65, -68, -70, -73, -76, -80, -83]
 
-    private let fftSize = 1024
-    private let bandEdges: [(Double, Double)] = [
-        (36, 90), (90, 180), (180, 360), (360, 720), (720, 1400), (1400, 3000), (3000, 9000)
-    ]
-
-    /// 高频天然比低频弱，这里按下标给每个频段补偿，让高处的柱子也能顶起来。
-    private let bandTiltDB: [Double] = [0, 0.8, 2.0, 3.6, 5.4, 7.2, 9.0]
+    enum StartResult {
+        case started, playerUnavailable, failed
+    }
 
     deinit {
         stop()
+        // 分析任务持有 self 直至完成，销毁 FFT 前无需等待分析队列。
+        if let setup = fftSetup { vDSP_destroy_fftsetup(setup) }
     }
 
-    func start() -> Bool {
-        if fftSetup != nil { return true }
+    @available(macOS 14.2, *)
+    func start(for player: PlayerSpectrum.Target, onBands: @escaping ([CGFloat]) -> Void) -> StartResult {
+        guard fftSetup != nil else { return .failed }
+        let processes = Self.processObjects(for: player)
+        guard !processes.isEmpty else { return .playerUnavailable }
 
-        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: [])
-        description.name = "DynamicIsland"
+        let description = CATapDescription(monoMixdownOfProcesses: processes)
+        description.name = "DynamicIsland Player Spectrum"
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+
+        if let uuid = tapUUID {
+            // 同一播放器在主进程与辅助进程间交接时，直接更新原 Tap，保留聚合设备和 IO。
+            if processes != tappedObjects {
+                description.uuid = uuid
+                var address = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyDescription,
+                                                         mScope: kAudioObjectPropertyScopeGlobal,
+                                                         mElement: kAudioObjectPropertyElementMain)
+                var ref = Unmanaged.passUnretained(description)
+                let size = UInt32(MemoryLayout.size(ofValue: ref))
+                let result = withExtendedLifetime(description) {
+                    AudioObjectSetPropertyData(tapID, &address, 0, nil, size, &ref)
+                }
+                guard result == noErr else { return .failed }
+                tappedObjects = processes
+            }
+            return resume(onBands: onBands)
+        }
 
         var tap = AudioObjectID(kAudioObjectUnknown)
         guard AudioHardwareCreateProcessTap(description, &tap) == noErr,
               tap != AudioObjectID(kAudioObjectUnknown) else {
-            return false
+            return .failed
         }
         tapID = tap
-        tapDescription = description
+        tapUUID = description.uuid
+        tappedObjects = processes
 
-        guard let outputUID = Self.defaultOutputDeviceUID() else {
-            shutdown()
-            return false
-        }
-
+        // 输入只来自进程 Tap。空的硬件设备列表确保耳机等设备的麦克风不会成为输入。
         let aggregate: [String: Any] = [
-            kAudioAggregateDeviceNameKey as String: "DynamicIsland Tap",
+            kAudioAggregateDeviceNameKey as String: "DynamicIsland Player Spectrum",
             kAudioAggregateDeviceUIDKey as String: UUID().uuidString,
-            kAudioAggregateDeviceMainSubDeviceKey as String: outputUID,
             kAudioAggregateDeviceIsPrivateKey as String: true,
-            kAudioAggregateDeviceIsStackedKey as String: false,
-            kAudioAggregateDeviceTapAutoStartKey as String: true,
-            kAudioAggregateDeviceSubDeviceListKey as String: [
-                [kAudioSubDeviceUIDKey as String: outputUID]
-            ],
+            kAudioAggregateDeviceSubDeviceListKey as String: [Any](),
             kAudioAggregateDeviceTapListKey as String: [
-                [
-                    kAudioSubTapUIDKey as String: description.uuid.uuidString,
-                    kAudioSubTapDriftCompensationKey as String: true
-                ]
+                [kAudioSubTapUIDKey as String: description.uuid.uuidString]
             ]
         ]
 
@@ -84,7 +103,7 @@ final class AudioSpectrumTap {
         guard AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID) == noErr,
               aggregateID != AudioObjectID(kAudioObjectUnknown) else {
             shutdown()
-            return false
+            return .failed
         }
         self.aggregateID = aggregateID
 
@@ -94,47 +113,56 @@ final class AudioSpectrumTap {
         }
         guard status == noErr, let procID = procID else {
             shutdown()
-            return false
+            return .failed
         }
         ioProcID = procID
 
-        guard AudioDeviceStart(aggregateID, procID) == noErr else {
-            shutdown()
-            return false
-        }
+        return resume(onBands: onBands)
+    }
 
-        guard let setup = vDSP_create_fftsetup(vDSP_Length(log2(Double(fftSize))), FFTRadix(kFFTRadix2)) else {
-            shutdown()
-            return false
+    @available(macOS 14.2, *)
+    private func resume(onBands: @escaping ([CGFloat]) -> Void) -> StartResult {
+        guard let procID = ioProcID, let format = Self.tapFormat(of: tapID) else { return .failed }
+        analysisQueue.sync {
+            self.onBands = onBands
+            prepareBands(sampleRate: format.mSampleRate)
+            lock.lock()
+            pendingCount = 0
+            writeIndex = 0
+            hasNewSamples = false
+            lock.unlock()
+            smoothed = [CGFloat](repeating: 0, count: 7)
+            bandPeaks = [Double](repeating: -80, count: 7)
         }
-        fftSetup = setup
+        if timer != nil { return .started }
+        guard AudioDeviceStart(aggregateID, procID) == noErr else { return .failed }
 
-        hannWindow = [Float](repeating: 0, count: fftSize)
-        for index in 0..<fftSize {
-            let angle: Double = 2.0 * Double.pi * Double(index) / Double(fftSize)
-            hannWindow[index] = Float(0.5 - 0.5 * cos(angle))
-        }
-
-        let analysisTimer = DispatchSource.makeTimerSource(
-            queue: DispatchQueue(label: "com.local.dynamicisland.spectrum", qos: .userInitiated)
-        )
-        analysisTimer.schedule(deadline: .now() + 0.25, repeating: .milliseconds(33))
+        let analysisTimer = DispatchSource.makeTimerSource(queue: analysisQueue)
+        analysisTimer.schedule(deadline: .now() + .milliseconds(100),
+                               repeating: .milliseconds(42), leeway: .milliseconds(4))
         analysisTimer.setEventHandler { [weak self] in self?.analyse() }
         analysisTimer.resume()
         timer = analysisTimer
 
-        return true
+        return .started
+    }
+
+    func pause() {
+        guard let timer = timer else { return }
+        timer.cancel()
+        self.timer = nil
+        if let procID = ioProcID, AudioDeviceStop(aggregateID, procID) != noErr {
+            shutdown()
+        }
     }
 
     func stop() {
-        timer?.cancel()
-        timer = nil
+        pause()
         shutdown()
     }
 
     private func shutdown() {
         if aggregateID != AudioObjectID(kAudioObjectUnknown), let procID = ioProcID {
-            AudioDeviceStop(aggregateID, procID)
             AudioDeviceDestroyIOProcID(aggregateID, procID)
         }
         ioProcID = nil
@@ -144,73 +172,76 @@ final class AudioSpectrumTap {
             aggregateID = AudioObjectID(kAudioObjectUnknown)
         }
 
-        if tapID != AudioObjectID(kAudioObjectUnknown) {
+        if #available(macOS 14.2, *), tapID != AudioObjectID(kAudioObjectUnknown) {
             AudioHardwareDestroyProcessTap(tapID)
             tapID = AudioObjectID(kAudioObjectUnknown)
         }
+        tapUUID = nil
+        tappedObjects.removeAll()
+    }
 
-        if let setup = fftSetup {
-            vDSP_destroy_fftsetup(setup)
-            fftSetup = nil
+    private func prepareBands(sampleRate: Double) {
+        let binWidth = sampleRate / Double(Self.fftSize)
+        let lastBin = Self.fftSize / 2 - 1
+        bandBins = zip(bandEdges, bandEdges.dropFirst()).map { lower, upper in
+            let first = min(max(1, Int(ceil(lower / binWidth))), lastBin)
+            let last = min(max(first, Int(ceil(upper / binWidth)) - 1), lastBin)
+            return first...last
         }
-        tapDescription = nil
     }
 
     private func consume(_ input: UnsafePointer<AudioBufferList>) {
-        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
-        guard let buffer = list.first, let data = buffer.mData else { return }
+        let buffer = input.pointee.mBuffers
+        guard input.pointee.mNumberBuffers == 1, buffer.mNumberChannels == 1,
+              let data = buffer.mData else { return }
+        let frames = Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride
+        guard frames > 0, lock.try() else { return }
 
-        let channelCount = max(1, Int(buffer.mNumberChannels))
-        let totalSamples = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-        guard totalSamples > 0 else { return }
-
-        let frames = totalSamples / channelCount
-        let samples = data.bindMemory(to: Float.self, capacity: totalSamples)
-
-        lock.lock()
-        if monoScratch.count < frames {
-            monoScratch = [Float](repeating: 0, count: frames)
-        }
-        if channelCount == 1 {
-            for index in 0..<frames { monoScratch[index] = samples[index] }
-        } else {
-            for index in 0..<frames { monoScratch[index] = samples[index * channelCount] }
-        }
-        monoScratch.withUnsafeBufferPointer { buffer in
-            if let base = buffer.baseAddress {
-                pending.append(contentsOf: UnsafeBufferPointer(start: base, count: frames))
+        // 滑动窗口只保留最近 2048 个样本。实时回调跳过锁竞争，且不申请内存。
+        let count = min(frames, Self.fftSize)
+        let source = data.assumingMemoryBound(to: Float.self).advanced(by: frames - count)
+        pending.withUnsafeMutableBufferPointer { output in
+            let base = output.baseAddress!
+            let tail = min(count, Self.fftSize - writeIndex)
+            base.advanced(by: writeIndex).update(from: source, count: tail)
+            if tail < count {
+                base.update(from: source.advanced(by: tail), count: count - tail)
             }
         }
-        if pending.count > 8_192 {
-            pending.removeFirst(pending.count - 8_192)
-        }
+        writeIndex = (writeIndex + count) % Self.fftSize
+        pendingCount = min(pendingCount + count, Self.fftSize)
+        hasNewSamples = true
         lock.unlock()
+    }
+
+    private func copyLatestFrame() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let size = Self.fftSize
+        guard pendingCount == size, hasNewSamples else { return false }
+        pending.withUnsafeBufferPointer { source in
+            frameBuffer.withUnsafeMutableBufferPointer { output in
+                let base = source.baseAddress!
+                let target = output.baseAddress!
+                let tail = size - writeIndex
+                target.update(from: base.advanced(by: writeIndex), count: tail)
+                target.advanced(by: tail).update(from: base, count: writeIndex)
+            }
+        }
+        hasNewSamples = false
+        return true
     }
 
     private func analyse() {
         guard let setup = fftSetup else { return }
-
-        var enough = false
-
-        lock.lock()
-        if pending.count >= fftSize {
-            let start = pending.count - fftSize
-            for index in 0..<fftSize {
-                frameBuffer[index] = pending[start + index]
-            }
-            pending.removeAll(keepingCapacity: true)
-            enough = true
-        }
-        lock.unlock()
-
-        guard enough else {
+        guard copyLatestFrame() else {
             publishSilence()
             return
         }
-
+        let fftSize = Self.fftSize
         var rms: Float = 0
         vDSP_rmsqv(frameBuffer, 1, &rms, vDSP_Length(fftSize))
-        if rms < 0.0008 {
+        if !rms.isFinite || rms < 0.00004 {
             publishSilence()
             return
         }
@@ -218,7 +249,7 @@ final class AudioSpectrumTap {
         vDSP_vmul(frameBuffer, 1, hannWindow, 1, &windowedBuffer, 1, vDSP_Length(fftSize))
 
         let half = fftSize / 2
-        let log2n = vDSP_Length(log2(Double(fftSize)))
+        let log2n = Self.fftLog2
 
         realBuffer.withUnsafeMutableBufferPointer { realPtr in
             imagBuffer.withUnsafeMutableBufferPointer { imagPtr in
@@ -234,86 +265,87 @@ final class AudioSpectrumTap {
             }
         }
 
-        let binWidth = 48_000.0 / Double(fftSize)
-        let magnitudes = magnitudeBuffer
-
-        for (index, edges) in bandEdges.enumerated() {
-            let start = max(1, Int(edges.0 / binWidth))
-            let end = min(half - 1, Int(edges.1 / binWidth))
-            guard end > start else { continue }
-
-            var sum: Float = 0
-            for bin in start...end { sum += magnitudes[bin] }
-            let amplitude = sqrt(Double(sum) / Double(end - start + 1)) / Double(fftSize)
-            decibelScratch[index] = 20.0 * log10(max(amplitude, 1e-7)) + bandTiltDB[index]
+        for (index, bins) in bandBins.enumerated() {
+            // 捕捉频段内的峰值，避免较宽的高频段被大量低能量频点平均掉。
+            let power = magnitudeBuffer[bins].max() ?? 0
+            let amplitude = sqrt(Double(power)) / Double(fftSize)
+            bandDecibels[index] = 20 * log10(max(amplitude, 1e-9))
         }
 
-        let decibelsPerBand = decibelScratch
-
-        // 自动增益：最响的频段往下 12dB 映射成 0，动态范围拉满。
-        let loudest = decibelsPerBand.max() ?? -80.0
-        peakDB = max(loudest, max(peakDB - 0.5, -46.0))
-        let floor = max(peakDB - 10.0, -72.0)
-
-        for index in 0..<decibelsPerBand.count {
-            var level = (decibelsPerBand[index] - floor) / 10.0
-            level = min(max(level, 0.0), 1.0)
-            // 提升对比：低处压得更低，高处保留原样
-            level = pow(level, 1.35)
-            valuesScratch[index] = CGFloat(level)
-        }
-
-        for index in 0..<smoothed.count {
-            let target = valuesScratch[index]
-            let rate: CGFloat = target > smoothed[index] ? 0.45 : 0.22
+        // 各段有独立增益，柱子高并不代表音乐响。用原始 RMS 判断响度，
+        // 约 -20 dBFS 以下保留 5.26 的响应，至 -11 dBFS 渐进减弱。
+        let peakReduction = 0.235 * Self.smoothStep(CGFloat(rms), from: 0.10, to: 0.28)
+        // 只在较响的段落逐渐拉开柱高，轻声及普通音量沿用原有曲线。
+        let contrast = Self.smoothStep(CGFloat(rms), from: 0.14, to: 0.28)
+        let strongest = bandDecibels.max() ?? -180
+        for index in bandDecibels.indices {
+            let decibels = bandDecibels[index]
+            let floor = bandFloors[index]
+            // 每段独立调整显示范围。弱高频不会被强低频压到零。
+            let reference = max(decibels + 5, floor + 34)
+            bandPeaks[index] = max(reference, bandPeaks[index] - 0.45)
+            let normalized = min(max((decibels - floor) / (bandPeaks[index] - floor), 0), 1)
+            // 保留频段之间的强弱差，高频仍用自己的增益响应。
+            let relative = max(0, 1 - (strongest - decibels) / 36)
+            let level = CGFloat(0.72 * pow(normalized, 0.85) + 0.28 * min(relative, normalized))
+            // 三种布局的静止圆点都接近 0.10，只按比例缩短高柱超出圆点的行程。
+            let travel = max(0, level - 0.10)
+            let limited = level - travel * peakReduction * Self.smoothStep(level, from: 0.50, to: 0.74)
+            // 保留最强频段的峰高。其余频段随当前强弱差和自身回落幅度降低，
+            // 差距较大时逐渐饱和，保留弱高频的活动空间。
+            let localDrop = bandPeaks[index] - reference
+            let gap = CGFloat(strongest - decibels + localDrop)
+            let separation = gap / (gap + 12)
+            let target = limited - max(0, limited - 0.10) * 0.38 * contrast * separation
+            let rate: CGFloat = target > smoothed[index] ? 0.42 : 0.28 + 0.08 * contrast
             smoothed[index] += (target - smoothed[index]) * rate
         }
 
         publish(smoothed)
     }
 
+    private static func smoothStep(_ value: CGFloat, from lower: CGFloat, to upper: CGFloat) -> CGFloat {
+        let t = clamp01((value - lower) / (upper - lower))
+        return t * t * (3 - 2 * t)
+    }
+
     private func publishSilence() {
-        for index in 0..<smoothed.count {
-            smoothed[index] *= 0.90
+        guard smoothed.contains(where: { $0 > 0 }) else { return }
+        for index in smoothed.indices {
+            smoothed[index] = smoothed[index] < 0.004 ? 0 : smoothed[index] * 0.68
         }
         publish(smoothed)
     }
 
     private func publish(_ values: [CGFloat]) {
-        let snapshot = values
-        DispatchQueue.main.async { [weak self] in
-            self?.onBands?(snapshot)
-        }
+        // 固定本帧所属的请求，切源或暂停后不把迟到的一帧送给新请求。
+        guard let handler = onBands else { return }
+        DispatchQueue.main.async { handler(values) }
     }
 
-    private static func defaultOutputDeviceUID() -> String? {
-        var deviceAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+    @available(macOS 14.2, *)
+    private static func tapFormat(of tap: AudioObjectID) -> AudioStreamBasicDescription? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        var deviceID = AudioObjectID(kAudioObjectUnknown)
-        var deviceSize = UInt32(MemoryLayout<AudioObjectID>.size)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &deviceAddress,
-            0,
-            nil,
-            &deviceSize,
-            &deviceID
-        ) == noErr else { return nil }
-
-        var uidAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var uid: CFString = "" as CFString
-        var uidSize = UInt32(MemoryLayout<CFString>.size)
-        let status = withUnsafeMutablePointer(to: &uid) { pointer -> OSStatus in
-            AudioObjectGetPropertyData(deviceID, &uidAddress, 0, nil, &uidSize, UnsafeMutableRawPointer(pointer))
-        }
-        guard status == noErr else { return nil }
-        return uid as String
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        guard AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &format) == noErr,
+              (8_000...384_000).contains(format.mSampleRate),
+              format.mChannelsPerFrame == 1,
+              format.mFormatID == kAudioFormatLinearPCM,
+              format.mFormatFlags & kAudioFormatFlagIsFloat != 0,
+              format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0,
+              format.mBytesPerFrame == MemoryLayout<Float>.stride else { return nil }
+        return format
     }
-}
+
+    @available(macOS 14.2, *)
+    private static func processObjects(for player: PlayerSpectrum.Target) -> [AudioObjectID] {
+        guard let app = NSRunningApplication(processIdentifier: player.pid), !app.isTerminated,
+              app.bundleIdentifier == player.bundleID, app.launchDate == player.launchDate else { return [] }
+        let owner = MusicApplication(bundleID: player.bundleID, pid: player.pid, name: "")
+        let objects = verifiedObjects(for: player, status: CoreAudioOutputStatus()) { pid, _ in
+           

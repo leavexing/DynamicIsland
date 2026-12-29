@@ -13,11 +13,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             queue: .main
         ) { [weak islandController] _ in
-            islandController?.reposition()
+            islandController?.reposition(force: false)
         }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         controller?.stop()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        controller?.reopenFromFinder()
+        return false
     }
 }

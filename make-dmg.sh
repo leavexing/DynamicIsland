@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-VERSION="5.20"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
 APP_NAME="DynamicIsland"
 DMG_NAME="${APP_NAME}-${VERSION}.dmg"
 STAGE="build/dmg-stage"

@@ -3,7 +3,7 @@ import AppKit
 /// AppleScript 通道：直接和「音乐」/ Spotify 对话，能拿到歌曲信息、封面、播放进度，
 /// 并读写随机播放与收藏。
 final class ScriptedPlayerBridge {
-    enum Player: String {
+    enum Player: String, CaseIterable {
         case music
         case spotify
 
@@ -25,178 +25,152 @@ final class ScriptedPlayerBridge {
     private let queue = DispatchQueue(label: "com.local.dynamicisland.applescript", qos: .utility)
     private var compiledScripts: [String: NSAppleScript] = [:]
     private var failedScripts: Set<String> = []
-    private var artworkCache: [String: NSImage] = [:]
-    private var artworkOrder: [String] = []
-    private var lastArtworkKey: String = ""
-    private var backoffUntil = Date.distantPast
-
-    func hasRunningPlayer() -> Bool {
-        !runningPlayers().isEmpty
+    private struct CachedArtwork {
+        let title: String
+        let artist: String
+        let album: String
+        let image: NSImage?
+        let readAt: CFTimeInterval
     }
+    private var artworkCache: [Player: CachedArtwork] = [:]
+    private var backoffUntil: [Player: Date] = [:]
+    private var readInFlight = false  // 仅主线程访问
 
-    func runningPlayerNames() -> String {
-        let names = runningPlayers().map { $0.appName }
-        return names.isEmpty ? "无" : names.joined(separator: "、")
-    }
-
-    func preferredPlayer() -> Player? {
-        runningPlayers().first
-    }
-
-    func fetch(_ completion: @escaping (NowPlayingTrack?) -> Void) {
-        let players = runningPlayers()
-        if players.isEmpty {
-            completion(nil)
-            return
-        }
-
+    /// 同时播放时需要知道每一个应用的状态，暂停但保留音频设备的应用不能占据灵动岛。
+    func fetch(only allowed: Set<Player>?, completion: @escaping ([PlayerReport]) -> Void) {
+        guard !readInFlight, allowed?.isEmpty != true else { completion([]); return }
+        let players = runningPlayers().filter { allowed?.contains($0) ?? true }
+        guard !players.isEmpty else { completion([]); return }
+        // 等待自动化授权或网络封面时，不能阻塞另一个播放器上岛，也不积压读取任务。
+        readInFlight = true
+        let timeout = Timer(timeInterval: 0.8, repeats: false) { _ in completion([]) }
+        RunLoop.main.add(timeout, forMode: .common)
         queue.async { [weak self] in
             guard let self = self else { return }
-            if Date() < self.backoffUntil {
-                DispatchQueue.main.async { completion(nil) }
-                return
+            var result: [PlayerReport] = []
+            for player in players where Date() >= (self.backoffUntil[player] ?? .distantPast) {
+                if let track = self.readTrack(from: player) { result.append(track) }
             }
-            var result: NowPlayingTrack?
-            for player in players {
-                if let track = self.readTrack(from: player) {
-                    result = track
-                    break
-                }
+            DispatchQueue.main.async {
+                self.readInFlight = false
+                guard timeout.isValid else { return }
+                timeout.invalidate()
+                completion(result)
             }
-            DispatchQueue.main.async { completion(result) }
         }
     }
 
     // MARK: - 读取
 
     private func runningPlayers() -> [Player] {
-        var result: [Player] = []
-        for app in NSWorkspace.shared.runningApplications {
-            if app.bundleIdentifier == Player.music.bundleID {
-                result.append(.music)
-            } else if app.bundleIdentifier == Player.spotify.bundleID {
-                result.append(.spotify)
-            }
+        NSWorkspace.shared.runningApplications.compactMap { app in
+            Player.allCases.first { $0.bundleID == app.bundleIdentifier }
         }
-        return result
     }
 
-    private func readTrack(from player: Player) -> NowPlayingTrack? {
-        let source = """
-        tell application "\(player.appName)"
-            set trackName to ""
-            try
-                set trackName to name of current track
-            end try
-            if trackName is "" then return ""
-            set playingFlag to "0"
-            try
-                if player state is playing then set playingFlag to "1"
-            end try
-            set artistName to ""
-            try
-                set artistName to artist of current track
-            end try
-            set albumName to ""
-            try
-                set albumName to album of current track
-            end try
-            set positionValue to 0
-            try
-                set positionValue to (player position) as integer
-            end try
-            set durationValue to 0
-            try
-                set durationValue to (duration of current track) as integer
-            end try
-            return playingFlag & (ASCII character 30) & trackName & (ASCII character 30) & artistName & (ASCII character 30) & albumName & (ASCII character 30) & (positionValue as string) & (ASCII character 30) & (durationValue as string)
-        end tell
-        """
+    private func readTrack(from player: Player) -> PlayerReport? {
+        let application = player == .music ? "/System/Applications/Music.app" : player.appName
+        let shuffleExpression = player == .music ? "shuffle enabled" : "shuffling"
+        let tempoExpression = player == .music ? "bpm of trackRef" : "0"
+        let favoriteExpression = player == .music ? "favorited of trackRef" : "loved of trackRef"
 
-        guard let raw = run(source, backoffOnFailure: true)?.stringValue, !raw.isEmpty else { return nil }
+        func metadataScript(includeFavorite: Bool) -> String {
+            let readFavorite = includeFavorite ? """
+                try
+                    set favoriteValue to \(favoriteExpression)
+                end try
+            """ : ""
+            return """
+            tell application "\(application)"
+                set trackRef to missing value
+                set trackName to ""
+                try
+                    set trackRef to current track
+                    set trackName to name of trackRef
+                end try
+                set playingFlag to missing value
+                try
+                    set playingFlag to (player state is playing)
+                end try
+                if trackName is "" then return {playingFlag, "", "", "", 0, 0, false, false, 0}
+                set artistName to ""
+                try
+                    set artistName to artist of trackRef
+                end try
+                set albumName to ""
+                try
+                    set albumName to album of trackRef
+                end try
+                set positionValue to 0
+                try
+                    set positionValue to player position
+                end try
+                set durationValue to 0
+                try
+                    set durationValue to duration of trackRef
+                end try
+                set shuffleValue to false
+                try
+                    set shuffleValue to \(shuffleExpression)
+                end try
+                set favoriteValue to false
+            \(readFavorite)
+                set tempoValue to 0
+                try
+                    set tempoValue to \(tempoExpression)
+                end try
+                return {playingFlag, trackName, artistName, albumName, positionValue, durationValue, shuffleValue, favoriteValue, tempoValue}
+            end tell
+            """
+        }
 
-        let parts = raw.components(separatedBy: "\u{1E}")
-        guard parts.count >= 2 else { return nil }
-        let isPlaying = parts[0] == "1"
-        let title = parts[1]
-        if title.isEmpty { return nil }
-        let artist = parts.count > 2 ? parts[2] : ""
-        let album = parts.count > 3 ? parts[3] : ""
-        let position = parts.count > 4 ? (Double(parts[4]) ?? 0) : 0
-        var trackDuration = parts.count > 5 ? (Double(parts[5]) ?? 0) : 0
+        let withFavorite = metadataScript(includeFavorite: true)
+        let source = compiledScript(withFavorite) != nil ? withFavorite : metadataScript(includeFavorite: false)
+        guard let fields = run(source, backoffOnFailure: player), fields.numberOfItems == 9 else { return nil }
+        let flag = fields.atIndex(1)
+        let hasState = flag?.descriptorType == typeBoolean || flag?.descriptorType == typeTrue
+            || flag?.descriptorType == typeFalse
+        let isPlaying = flag?.booleanValue ?? false
+        guard let title = NowPlayingTrack.normalizedTitle(fields.atIndex(2)?.stringValue) else {
+            return PlayerReport(nil, playerID: player.bundleID, playing: hasState ? isPlaying : nil)
+        }
+        let tempo = Int(fields.atIndex(9)?.int32Value ?? 0)
+        let artist = fields.atIndex(3)?.stringValue ?? ""
+        let album = fields.atIndex(4)?.stringValue ?? ""
+        let position = fields.atIndex(5)?.doubleValue ?? 0
+        var trackDuration = fields.atIndex(6)?.doubleValue ?? 0
         if player == .spotify && trackDuration > 10_000 {
             trackDuration = trackDuration / 1000.0
         }
 
-        let key = player.rawValue + "|" + title + "|" + artist
-        var artwork: NSImage?
-        if key == lastArtworkKey {
-            artwork = artworkCache[key]
+        let artwork: NSImage?
+        // 先收到曲名时封面可能尚未就绪。缺图时低频重试，成功后沿用到下一首。
+        if let cached = artworkCache[player], cached.title == title, cached.artist == artist, cached.album == album,
+           cached.image != nil || CACurrentMediaTime() - cached.readAt < 15 {
+            artwork = cached.image
         } else {
-            artwork = loadArtwork(for: player, key: key)
-            lastArtworkKey = key
+            artwork = loadArtwork(for: player)
+            artworkCache[player] = CachedArtwork(title: title, artist: artist, album: album, image: artwork,
+                                                  readAt: CACurrentMediaTime())
         }
 
-        let flags = fetchPlaybackFlags(for: player)
-
-        return NowPlayingTrack(
+        return PlayerReport(NowPlayingTrack(
             title: title,
             artist: artist,
             album: album,
             artwork: artwork,
             isPlaying: isPlaying,
             source: player == .music ? .music : .spotify,
-            elapsed: max(position, 0),
-            duration: max(trackDuration, 0),
-            shuffleEnabled: flags.shuffle,
-            favorited: flags.favorited
-        )
+            elapsed: position.isFinite ? max(position, 0) : 0,
+            duration: trackDuration.isFinite ? max(trackDuration, 0) : 0,
+            shuffleEnabled: fields.atIndex(7)?.booleanValue ?? false,
+            favorited: fields.atIndex(8)?.booleanValue ?? false,
+            beatsPerMinute: (30...300).contains(tempo) ? tempo : nil,
+            hasPlaybackState: hasState
+        ))
     }
 
-    private func fetchPlaybackFlags(for player: Player) -> (shuffle: Bool, favorited: Bool) {
-        let shuffleExpr = player == .music ? "shuffle enabled" : "shuffling"
-        let favoriteExpr = player == .music ? "favorited of current track" : "loved of current track"
-
-        let withFavorite = """
-        tell application "\(player.appName)"
-            set shuffleValue to false
-            try
-                set shuffleValue to \(shuffleExpr)
-            end try
-            set favoriteValue to false
-            try
-                set favoriteValue to \(favoriteExpr)
-            end try
-            return (shuffleValue as string) & "|" & (favoriteValue as string)
-        end tell
-        """
-
-        if let raw = run(withFavorite)?.stringValue {
-            let parts = raw.components(separatedBy: "|")
-            let shuffle = parts.first == "true"
-            let favorite = parts.count > 1 && parts[1] == "true"
-            return (shuffle, favorite)
-        }
-
-        let withoutFavorite = """
-        tell application "\(player.appName)"
-            set shuffleValue to false
-            try
-                set shuffleValue to \(shuffleExpr)
-            end try
-            return (shuffleValue as string)
-        end tell
-        """
-
-        if let raw = run(withoutFavorite)?.stringValue {
-            return (raw == "true", false)
-        }
-        return (false, false)
-    }
-
-    private func loadArtwork(for player: Player, key: String) -> NSImage? {
-        var image: NSImage?
-
+    private func loadArtwork(for player: Player) -> NSImage? {
         switch player {
         case .music:
             let source = """
@@ -206,12 +180,8 @@ final class ScriptedPlayerBridge {
                 end try
             end tell
             """
-            if let descriptor = run(source) {
-                let data = descriptor.data
-                if !data.isEmpty {
-                    image = NSImage(data: data)
-                }
-            }
+            guard let data = run(source)?.data else { return nil }
+            return ArtworkThumbnail.make(from: data)
         case .spotify:
             let source = """
             tell application "Spotify"
@@ -220,61 +190,52 @@ final class ScriptedPlayerBridge {
                 end try
             end tell
             """
-            if let urlString = run(source)?.stringValue, let url = URL(string: urlString) {
-                image = NSImage(contentsOf: url)
-            }
+            guard let urlString = run(source)?.stringValue,
+                  let url = URL(string: urlString),
+                  let data = try? Data(contentsOf: url) else { return nil }
+            return ArtworkThumbnail.make(from: data)
         }
-
-        if let image = image {
-            let scaled = ScriptedPlayerBridge.downscale(image, maxSide: 512)
-            artworkCache[key] = scaled
-            artworkOrder.append(key)
-            if artworkOrder.count > 8 {
-                let oldKey = artworkOrder.removeFirst()
-                artworkCache.removeValue(forKey: oldKey)
-            }
-            return scaled
-        }
-        return nil
-    }
-
-    /// 封面只需要在 46pt 的框里显示，统一缩到 512，避免每张原图都占内存。
-    private static func downscale(_ image: NSImage, maxSide: CGFloat) -> NSImage {
-        let size = image.size
-        let longest = max(size.width, size.height)
-        guard longest > maxSide, longest > 0 else { return image }
-
-        let scale = maxSide / longest
-        let target = NSSize(width: size.width * scale, height: size.height * scale)
-        let resized = NSImage(size: target)
-        resized.lockFocus()
-        image.draw(
-            in: NSRect(origin: .zero, size: target),
-            from: NSRect(origin: .zero, size: size),
-            operation: .copy,
-            fraction: 1.0
-        )
-        resized.unlockFocus()
-        return resized
     }
 
     // MARK: - 指令
 
-    func togglePlayPause(for player: Player) {
+    func send(_ command: PlaybackCommand, to player: Player) {
+        let action: String
+        switch command {
+        case .toggle: action = "playpause"
+        case .previous: action = "previous track"
+        case .next: action = "next track"
+        }
+        let time = CACurrentMediaTime()
+        guard let running = NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID).first else { return }
         queue.async { [weak self] in
-            _ = self?.run("tell application \"\(player.appName)\" to playpause")
+            guard !running.isTerminated, CACurrentMediaTime() - time < 1.5 else { return }
+            _ = self?.run("tell application \"\(player.appName)\" to \(action)")
         }
     }
 
-    func next(for player: Player) {
-        queue.async { [weak self] in
-            _ = self?.run("tell application \"\(player.appName)\" to next track")
+    func seek(to seconds: Double, in player: Player, isCurrent: @escaping () -> Bool,
+              completion: @escaping (Bool) -> Void) {
+        guard seconds.isFinite, seconds >= 0,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: player.bundleID).first else {
+            completion(false)
+            return
         }
-    }
-
-    func previous(for player: Player) {
-        queue.async { [weak self] in
-            _ = self?.run("tell application \"\(player.appName)\" to previous track")
+        let deadline = CACurrentMediaTime() + 1
+        queue.async {
+            // 每次位置不同，不能将临时脚本存进常驻脚本缓存。
+            let value = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), seconds)
+            let source = "tell application \"\(player.appName)\" to set player position to \(value)"
+            let script = NSAppleScript(source: source)
+            guard DispatchQueue.main.sync(execute: isCurrent) else { return }
+            guard !app.isTerminated, CACurrentMediaTime() < deadline, let script = script else {
+                DispatchQueue.main.async { completion(false) }
+                return
+            }
+            var error: NSDictionary?
+            script.executeAndReturnError(&error)
+            let success = error == nil
+            DispatchQueue.main.async { if isCurrent() { completion(success) } }
         }
     }
 
@@ -310,25 +271,25 @@ final class ScriptedPlayerBridge {
 
     // MARK: - 执行
 
-    private func run(_ source: String, backoffOnFailure: Bool = false) -> NSAppleEventDescriptor? {
-        if failedScripts.contains(source) { return nil }
-
-        let script: NSAppleScript
-        if let cached = compiledScripts[source] {
-            script = cached
-        } else if let created = NSAppleScript(source: source) {
-            compiledScripts[source] = created
-            script = created
-        } else {
+    private func compiledScript(_ source: String) -> NSAppleScript? {
+        if let cached = compiledScripts[source] { return cached }
+        guard !failedScripts.contains(source) else { return nil }
+        guard let script = NSAppleScript(source: source),
+              script.compileAndReturnError(nil) else {
             failedScripts.insert(source)
             return nil
         }
+        compiledScripts[source] = script
+        return script
+    }
 
+    private func run(_ source: String, backoffOnFailure: Player? = nil) -> NSAppleEventDescriptor? {
+        guard let script = compiledScript(source) else { return nil }
         var errorInfo: NSDictionary?
         let result = script.executeAndReturnError(&errorInfo)
         if errorInfo != nil {
-            if backoffOnFailure {
-                backoffUntil = Date().addingTimeInterval(20)
+            if let player = backoffOnFailure {
+                backoffUntil[player] = Date().addingTimeInterval(20)
             }
             return nil
         }

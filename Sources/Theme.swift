@@ -36,3 +36,8 @@ func clamp01(_ value: CGFloat) -> CGFloat {
 func interpolate(_ from: CGFloat, _ to: CGFloat, _ t: CGFloat) -> CGFloat {
     from + (to - from) * t
 }
+
+func smoothStep(_ value: CGFloat) -> CGFloat {
+    let t = clamp01(value)
+    return t * t * (3 - 2 * t)
+}

@@ -26,7 +26,7 @@ if ! swiftc \
     -framework CoreAudio \
     -framework AudioToolbox \
     -framework Accelerate \
-    -framework CoreImage \
+    -framework ImageIO \
     Sources/*.swift \
     -o "$APP_DIR/Contents/MacOS/$APP_NAME" >"$LOG" 2>&1; then
     echo "✗ 编译失败，错误如下（完整日志在 ${LOG}）："
@@ -61,7 +61,9 @@ if [ -f Resources/AppIcon.icns ]; then
     cp Resources/AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 fi
 
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+./build-adapter.sh "$APP_DIR"
+codesign --force --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist 2>/dev/null || echo "?")"
 echo "✅ 构建完成：${APP_DIR}（版本 ${VERSION}）"
