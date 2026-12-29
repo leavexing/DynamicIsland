@@ -1,68 +1,145 @@
 import AppKit
+import QuartzCore
 
-/// 七根细圆角柱，每根对应一个频段，高度各自独立、跟随节拍跳动，颜色取自封面。
+/// 模拟律动由系统合成器播放，真实频谱则更新同一组图层的高度。
 final class WaveformView: NSView {
-    var isPlaying: Bool = false {
-        didSet {
-            if !isPlaying {
-                for index in 0..<targets.count { targets[index] = 0 }
-            }
-            needsDisplay = true
-        }
-    }
+    private static let animationKey = "rhythm"
+    private static let referenceHeight: CGFloat = 30
+    private static let defaultTempo = 108
+    private let bars = (0..<7).map { _ in CALayer() }
+    private var activeTempo: Int?
+    private var spectrumLevels: [CGFloat]?
 
     var colors: [NSColor] = ArtworkPalette.neutral {
-        didSet { needsDisplay = true }
+        didSet { updateColors() }
     }
 
-    private let barCount = 7
-    private var levels = [CGFloat](repeating: 0, count: 7)
-    private var targets = [CGFloat](repeating: 0, count: 7)
-    private var displayed = [CGFloat](repeating: 0, count: 7)
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        for bar in bars {
+            layer?.addSublayer(bar)
+        }
+        updateColors()
+    }
 
-    func setBands(_ bands: [CGFloat]) {
-        guard bands.count == barCount else { return }
-        for index in 0..<barCount {
-            var value = bands[index]
-            if value < 0 { value = 0 }
-            if value > 1 { value = 1 }
-            targets[index] = value
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateColors() {
+        let palette = colors.isEmpty ? ArtworkPalette.neutral : colors
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.backgroundColor = palette[min(index, palette.count - 1)].cgColor
+        }
+        CATransaction.commit()
+    }
+
+    override func layout() {
+        super.layout()
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        let width = max(1.4, min(3.4, bounds.width / CGFloat(bars.count * 2 - 1)))
+        let spacing = (bounds.width - width) / CGFloat(bars.count - 1)
+        let scale = bounds.height / Self.referenceHeight
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.position = CGPoint(x: width / 2 + CGFloat(index) * spacing, y: bounds.midY)
+            // 缩放固定高度的动画，让展开和收起时的节奏连续。
+            bar.bounds = CGRect(x: 0, y: 0, width: width, height: barHeight(at: index, width: width))
+            bar.cornerRadius = width / 2
+            bar.transform = CATransform3DMakeScale(1, scale, 1)
+        }
+        CATransaction.commit()
+    }
+
+    func play(elapsed: Double, beatsPerMinute: Int?, realign: Bool) {
+        let tempo = beatsPerMinute ?? Self.defaultTempo
+        guard realign || tempo != activeTempo else { return }
+        if spectrumLevels != nil {
+            spectrumLevels = nil
+            updateBarHeights()
+        }
+        activeTempo = tempo
+
+        let duration = 8 * 60.0 / Double(tempo)
+        let offset = max(0, elapsed).truncatingRemainder(dividingBy: duration)
+        for (index, bar) in bars.enumerated() {
+            let pulse = CAKeyframeAnimation(keyPath: "bounds.size.height")
+            pulse.values = Self.heights[index]
+            pulse.calculationMode = .cubic
+            pulse.duration = duration
+            pulse.timeOffset = offset
+            pulse.repeatCount = .infinity
+            bar.add(pulse, forKey: Self.animationKey)
         }
     }
 
-    func step(dt: CGFloat) {
-        var changed = false
-        for index in 0..<levels.count {
-            let target = isPlaying ? targets[index] : 0
-            let rate: CGFloat = target > levels[index] ? 11.0 : 5.0
-            let factor = CGFloat(1.0 - exp(-Double(rate) * Double(max(dt, 0.001))))
-            let next = levels[index] + (target - levels[index]) * factor
-            if abs(next - levels[index]) > 0.0004 { changed = true }
-            levels[index] = next
-
-            let value = 0.02 + 0.98 * next
-            if abs(value - displayed[index]) > 0.0004 { changed = true }
-            displayed[index] = value
+    func stop() {
+        stopRhythmAnimation()
+        if spectrumLevels != nil {
+            spectrumLevels = nil
+            updateBarHeights()
         }
-        if changed { needsDisplay = true }
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let width = bounds.width
-        let height = bounds.height
-        guard width > 4, height > 4 else { return }
+    func showSpectrum(_ levels: [CGFloat]) {
+        guard levels.count == bars.count else { return }
+        stopRhythmAnimation()
+        spectrumLevels = levels
+        updateBarHeights()
+    }
 
-        let barWidth = max(1.4, min(3.4, width / CGFloat(barCount * 2 - 1)))
-        let gap = (width - barWidth * CGFloat(barCount)) / CGFloat(barCount - 1)
+    private func stopRhythmAnimation() {
+        guard activeTempo != nil else { return }
+        activeTempo = nil
+        for bar in bars { bar.removeAnimation(forKey: Self.animationKey) }
+    }
 
-        for index in 0..<barCount {
-            let color = colors.isEmpty ? ArtworkPalette.neutral[0] : colors[min(index, colors.count - 1)]
-            let barHeight = max(barWidth, height * displayed[index])
-            let x = CGFloat(index) * (barWidth + gap)
-            let rect = NSRect(x: x, y: (height - barHeight) / 2, width: barWidth, height: barHeight)
-            let path = NSBezierPath(roundedRect: rect, xRadius: barWidth / 2, yRadius: barWidth / 2)
-            color.setFill()
-            path.fill()
+    private func barHeight(at index: Int, width: CGFloat) -> CGFloat {
+        let scale = bounds.height / Self.referenceHeight
+        let minimum = width / scale
+        guard let level = spectrumLevels?[index] else { return minimum }
+        // 真实频谱以静止时的圆点为基准，缩小 10% 的可见行程。
+        let fullHeight = max(minimum, Self.displayHeight(for: level))
+        return interpolate(minimum, fullHeight, 0.90)
+    }
+
+    private func updateBarHeights() {
+        guard bounds.width > 4, bounds.height > 4 else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (index, bar) in bars.enumerated() {
+            bar.bounds.size.height = barHeight(at: index, width: bar.bounds.width)
         }
+        CATransaction.commit()
+    }
+
+    private static func displayHeight(for level: CGFloat) -> CGFloat {
+        referenceHeight * interpolate(0.02, 1, clamp01(level))
+    }
+
+    /// 八拍为一组，前后各柱交错强调正拍和反拍。首尾取同一高度，循环时连续。
+    private static let heights: [[CGFloat]] = (0..<7).map { column in
+        let phase = Double(column) * 1.35
+        let samples = (0..<32).map { step in
+            let angle = Double(step) * 2 * Double.pi / 32
+            let beat = cos(8 * angle - phase)
+            let accent = cos(3 * angle + phase * 0.7)
+            let sway = sin(5 * angle - phase * 1.3)
+            return 0.22 * beat + 0.12 * accent + 0.07 * sway
+        }
+        // 5.20 的模拟律动经平滑后的高度范围，保留当前动画的节拍与相位。
+        let position = CGFloat(column) / 6
+        let lower = interpolate(0.35, 0.38, position)
+        let upper = interpolate(0.64, 0.625, position)
+        let minimum = samples.min()!
+        let span = samples.max()! - minimum
+        let cycle = samples.map { sample in
+            displayHeight(for: interpolate(lower, upper, CGFloat((sample - minimum) / span)))
+        }
+        return cycle + [cycle[0]]
     }
 }
